@@ -1,9 +1,12 @@
 import os
 import re
+import html
 import random
 import asyncio
-from datetime import datetime, timedelta
 import threading
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import httpx
 from bs4 import BeautifulSoup
 import gspread
@@ -67,6 +70,42 @@ DEFAULT_DEPARTMENTS = [
     ("Car & Motorbike", "4772061031", 35),
 ]
 
+# --- Sheet Header & Status Helpers ---
+def get_row_status(row: dict) -> str:
+    """Sheet mein column header 'status' ho ya 'tracked_items', dono ko handle karega."""
+    val = row.get("status")
+    if val is None:
+        val = row.get("tracked_items", "PENDING")
+    return str(val or "PENDING").strip().upper()
+
+def get_status_col_index() -> int:
+    """Tracked sheet mein status column ka exact index nikalta hai (default 12)."""
+    headers = [h.strip().lower() for h in tracked_sheet.row_values(1)]
+    for col_name in ("status", "tracked_items"):
+        if col_name in headers:
+            return headers.index(col_name) + 1
+    return 12
+
+def normalize_title_prefix(title: str) -> str:
+    """Color/size variants pakadne ke liye title ke pehle 32 clean characters."""
+    cleaned = re.sub(r"[^a-z0-9\s]", "", str(title).lower()).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:32]
+
+def parse_demand_score(demand_text: str) -> int:
+    """'10K+ bought' ya '800+ bought' ko numeric score mein badalta hai priority sorting ke liye."""
+    txt = str(demand_text or "").upper()
+    m_k = re.search(r"(\d+(?:\.\d+)?)\s*K\+", txt)
+    if m_k:
+        return int(float(m_k.group(1)) * 1000)
+    m_num = re.search(r"(\d+)\+", txt)
+    if m_num:
+        return int(m_num.group(1))
+    m_rev = re.search(r"\((\d[\d,]*)\)", txt)
+    if m_rev:
+        return int(m_rev.group(1).replace(",", "")) // 10
+    return 0
+
 # --- State Helpers (bot_state tab) ---
 def get_state(key: str, default: str = "") -> str:
     rows = state_sheet.get_all_records()
@@ -125,13 +164,17 @@ def get_today_posted_count() -> int:
     t = today_str()
     return sum(1 for r in rows if str(r.get("posted_at", "")).startswith(t))
 
-def is_asin_already_posted(asin: str) -> bool:
-    """Strict duplicate check: agar ASIN pehle kabhi channel par gaya hai toh skip."""
+def get_seen_asins_set() -> set:
+    """Ek hi API call mein saare posted ASINs fetch karta hai."""
     keys = seen_sheet.col_values(1)
+    seen = set()
     for k in keys:
-        if k.startswith(f"{asin}_") or k == asin:
-            return True
-    return False
+        k = str(k).strip()
+        if "_" in k:
+            seen.add(k.split("_")[0])
+        elif k:
+            seen.add(k)
+    return seen
 
 # --- Scraper ---
 async def fetch_html(url: str):
@@ -146,10 +189,10 @@ async def fetch_html(url: str):
     return None
 
 async def discover_asins_from_page(page_url: str, limit: int = 5):
-    html = await fetch_html(page_url)
-    if not html:
+    html_text = await fetch_html(page_url)
+    if not html_text:
         return []
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html_text, "lxml")
     asins = []
 
     for el in soup.select("[data-asin]"):
@@ -168,7 +211,7 @@ async def discover_asins_from_page(page_url: str, limit: int = 5):
                 break
 
     if len(asins) < limit:
-        for m in re.findall(r'\\?"asin\\?"\s*:\s*\\?"(B0[A-Z0-9]{8})\\?"', html):
+        for m in re.findall(r'\\?"asin\\?"\s*:\s*\\?"(B0[A-Z0-9]{8})\\?"', html_text):
             if m not in asins:
                 asins.append(m)
             if len(asins) >= limit:
@@ -179,10 +222,10 @@ async def discover_asins_from_page(page_url: str, limit: int = 5):
 
 async def scrape_amazon_product(asin: str):
     url = f"https://www.amazon.in/dp/{asin}"
-    html = await fetch_html(url)
-    if not html:
+    html_text = await fetch_html(url)
+    if not html_text:
         return None
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html_text, "lxml")
 
     t_el = soup.select_one("#productTitle")
     title = t_el.get_text(strip=True)[:120] if t_el else None
@@ -246,6 +289,12 @@ async def run_scan(notify_chat_id=None, bot=None) -> int:
 
         existing_rows = tracked_sheet.get_all_records()
         existing_asins = {str(r.get("asin", "")).strip() for r in existing_rows}
+        existing_prefixes = {
+            normalize_title_prefix(r.get("title", ""))
+            for r in existing_rows
+            if r.get("title")
+        }
+        seen_asins = get_seen_asins_set()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
         for cat in cats:
@@ -264,13 +313,18 @@ async def run_scan(notify_chat_id=None, bot=None) -> int:
             for asin in asins:
                 if added_count >= SCAN_ITEMS_TARGET:
                     break
-                # Strict anti-duplicate: na sheet mein ho, na pehle kabhi post hua ho
-                if asin in existing_asins or is_asin_already_posted(asin):
+                if asin in existing_asins or asin in seen_asins:
                     continue
 
                 data = await scrape_amazon_product(asin)
                 if not data or not data["price"]:
                     await asyncio.sleep(3)
+                    continue
+
+                # Variant duplicate check (same jacket/watch ke alag colors skip)
+                prefix = normalize_title_prefix(data["title"])
+                if prefix and prefix in existing_prefixes:
+                    await asyncio.sleep(2)
                     continue
 
                 if data["discount_pct"] >= min_disc:
@@ -280,6 +334,8 @@ async def run_scan(notify_chat_id=None, bot=None) -> int:
                         data["image_url"], data["url"], now_str, "PENDING"
                     ])
                     existing_asins.add(asin)
+                    if prefix:
+                        existing_prefixes.add(prefix)
                     added_count += 1
 
                 await asyncio.sleep(3)
@@ -291,7 +347,7 @@ async def run_scan(notify_chat_id=None, bot=None) -> int:
                 text=(
                     f"✅ <b>Scan Complete!</b>\n"
                     f"Naye unique items queue mein add (PENDING): <b>{added_count}</b>\n\n"
-                    f"Auto-poster inhe 1–2.5 ghante ke gap par channel par daalta rahega."
+                    f"Auto-poster high-demand deals ko 1–2.5 ghante ke gap par daalta rahega."
                 ),
                 parse_mode="HTML"
             )
@@ -300,40 +356,66 @@ async def run_scan(notify_chat_id=None, bot=None) -> int:
     return added_count
 
 async def post_one_pending_deal(bot, fallback_chat_id=None) -> bool:
-    """Queue se sirf 1 non-duplicate deal post karta hai aur next random time set karta hai."""
+    """High-demand PENDING deals mein se 1 non-duplicate deal post karta hai."""
     posted_today = get_today_posted_count()
     if posted_today >= DAILY_POST_LIMIT:
         return False
 
     rows = tracked_sheet.get_all_records()
+    seen_asins = get_seen_asins_set()
+    status_col = get_status_col_index()
+
+    # Tracked sheet mein pehle se posted titles ka prefix nikal lo taaki purane variants skip hon
+    posted_prefixes = {
+        normalize_title_prefix(r.get("title", ""))
+        for r in rows
+        if get_row_status(r) == "POSTED" and r.get("title")
+    }
+
     now = datetime.now()
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
+    # Sabhi PENDING rows ko demand score (10K+ bought pehle) ke hisaab se sort karo
+    candidates = []
     for idx, r in enumerate(rows, start=2):
-        status = str(r.get("status", "PENDING")).strip().upper()
-        if status == "POSTED":
+        if get_row_status(r) == "POSTED":
             continue
-
         asin = str(r.get("asin", "")).strip()
         price = clean_price(str(r.get("current_price", "")))
         if not asin or not price:
             continue
 
-        # Double safety: agar ASIN pehle post ho chuka hai toh skip & mark POSTED
-        if is_asin_already_posted(asin):
-            tracked_sheet.update_cell(idx, 12, "POSTED")
+        if asin in seen_asins:
+            tracked_sheet.update_cell(idx, status_col, "POSTED")
             continue
 
-        cat_name = str(r.get("category", "DEAL")).strip()
-        title = str(r.get("title", "Amazon Deal")).strip()
-        demand = str(r.get("demand", "Popular Deal")).strip()
+        demand_text = str(r.get("demand_signal") or r.get("demand") or "Popular Deal").strip()
+        score = parse_demand_score(demand_text)
+        candidates.append((score, idx, r))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+
+    for score, idx, r in candidates:
+        asin = str(r.get("asin", "")).strip()
+        price = clean_price(str(r.get("current_price", "")))
+        raw_title = str(r.get("title", "Amazon Deal")).strip()
+        prefix = normalize_title_prefix(raw_title)
+
+        # Agar is product ka koi variant pehle post ho chuka hai toh skip & mark POSTED
+        if prefix and prefix in posted_prefixes:
+            tracked_sheet.update_cell(idx, status_col, "POSTED")
+            continue
+
+        cat_name = html.escape(str(r.get("category", "DEAL")).strip().upper())
+        title = html.escape(raw_title)
+        demand = html.escape(str(r.get("demand_signal") or r.get("demand") or "Popular Deal").strip())
         mrp = clean_price(str(r.get("mrp", ""))) or price
         disc = r.get("discount_pct", 0)
         image_url = str(r.get("image_url", "")).strip()
         aff_url = make_affiliate_url(asin)
 
         caption = (
-            f"🔥 <b>{disc}% OFF | {cat_name.upper()}</b>\n\n"
+            f"🔥 <b>{disc}% OFF | {cat_name}</b>\n\n"
             f"<b>{title}</b>\n"
             f"📊 <i>{demand}</i>\n\n"
             f"💰 <b>Deal Price:</b> ₹{price:,.0f}\n"
@@ -363,14 +445,13 @@ async def post_one_pending_deal(bot, fallback_chat_id=None) -> bool:
                 )
             deal_key = f"{asin}_{int(price)}"
             seen_sheet.append_row([deal_key, "amazon", price, now_str])
-            tracked_sheet.update_cell(idx, 12, "POSTED")
+            tracked_sheet.update_cell(idx, status_col, "POSTED")
 
-            # Agli post ke liye random 60-150 min (1-2.5 hr) gap schedule karo
             gap_min = random.randint(MIN_POST_GAP_MIN, MAX_POST_GAP_MIN)
             next_time = now + timedelta(minutes=gap_min)
             set_state("next_post_at", next_time.strftime("%Y-%m-%d %H:%M"))
             set_state("last_post_at", now_str)
-            print(f"Posted {asin}. Next auto-post after {gap_min} min at {next_time.strftime('%H:%M')}")
+            print(f"Posted {asin} (demand score: {score}). Next post in {gap_min} min at {next_time.strftime('%H:%M')}")
             return True
         except Exception as e:
             print(f"Post error ({asin}): {e}")
@@ -380,7 +461,6 @@ async def post_one_pending_deal(bot, fallback_chat_id=None) -> bool:
 
 # --- Background Jobs ---
 async def auto_drip_job(context: ContextTypes.DEFAULT_TYPE):
-    """Har 15 min mein check karta hai ki kya next post ka time ho gaya hai."""
     if get_today_posted_count() >= DAILY_POST_LIMIT:
         return
 
@@ -393,16 +473,14 @@ async def auto_drip_job(context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             pass
 
-    # Agar queue mein 2 se kam PENDING items bache hain toh pehle scan kar lo
     rows = tracked_sheet.get_all_records()
-    pending = sum(1 for r in rows if str(r.get("status", "PENDING")).upper() != "POSTED")
+    pending = sum(1 for r in rows if get_row_status(r) != "POSTED")
     if pending < 2:
         await run_scan(bot=context.bot)
 
     await post_one_pending_deal(context.bot)
 
 async def daily_scan_job(context: ContextTypes.DEFAULT_TYPE):
-    """Roz ek baar Amazon Today's Deals se fresh unique items queue mein add karta hai."""
     await run_scan(bot=context.bot)
 
 # --- Commands ---
@@ -427,25 +505,29 @@ async def list_items(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("Abhi Sheet mein koi product nahi hai. /scan chalao.")
         return
+
+    posted_rows = [r for r in rows if get_row_status(r) == "POSTED"]
+    pending_rows = [r for r in rows if get_row_status(r) != "POSTED"]
+
     lines = ["ASIN       | CAT        | NAME              | PRICE | ST", "-" * 56]
-    for r in rows[-15:]:
+    for r in pending_rows[:15]:
         asin = str(r.get("asin", ""))[:10].ljust(10)
         cat = str(r.get("category", ""))[:10].ljust(10)
         name = str(r.get("title", ""))[:17].ljust(17)
         price = f"₹{int(clean_price(str(r.get('current_price', 0))) or 0)}".ljust(5)
-        st = "OK" if str(r.get("status", "")).upper() == "POSTED" else "Q"
-        lines.append(f"{asin} | {cat} | {name} | {price} | {st}")
+        lines.append(f"{asin} | {cat} | {name} | {price} | Q")
+
     msg = (
-        f"<b>📦 Tracked Items ({len(rows)} total, last 15)</b>\n"
-        f"<pre>{chr(10).join(lines)}</pre>\n"
-        f"<i>Q = Pending | OK = Posted</i>"
+        f"<b>📦 Tracked: {len(rows)} (✅ {len(posted_rows)} Posted | ⏳ {len(pending_rows)} Pending)</b>\n"
+        f"<i>Next 15 Pending Deals in Queue:</i>\n"
+        f"<pre>{html.escape(chr(10).join(lines))}</pre>"
     )
     await update.message.reply_text(msg, parse_mode="HTML")
 
 async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     posted_today = get_today_posted_count()
     rows = tracked_sheet.get_all_records()
-    pending = sum(1 for r in rows if str(r.get("status", "PENDING")).upper() != "POSTED")
+    pending = sum(1 for r in rows if get_row_status(r) != "POSTED")
     next_post = get_state("next_post_at", "Ready now")
     msg = (
         f"<b>📊 Aaj Ka Check ({today_str()})</b>\n\n"
@@ -463,7 +545,7 @@ async def post_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ok = await post_one_pending_deal(context.bot, fallback_chat_id=update.effective_chat.id)
     if ok:
         await update.message.reply_text(
-            f"✅ 1 deal post ho gayi! Aaj ka total: <b>{get_today_posted_count()} / {DAILY_POST_LIMIT}</b>\n"
+            f"✅ 1 high-demand deal post ho gayi! Aaj ka total: <b>{get_today_posted_count()} / {DAILY_POST_LIMIT}</b>\n"
             f"Agli auto-post: <b>{get_state('next_post_at')}</b>",
             parse_mode="HTML"
         )
@@ -474,7 +556,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = tracked_sheet.get_all_records()
     seen_rows = seen_sheet.get_all_records()
     posted_today = get_today_posted_count()
-    pending = sum(1 for r in rows if str(r.get("status", "PENDING")).upper() != "POSTED")
+    pending = sum(1 for r in rows if get_row_status(r) != "POSTED")
     msg = (
         f"<b>📈 DealBot Live Status ({today_str()})</b>\n\n"
         f"• <b>Today's Posts:</b> {posted_today} / {DAILY_POST_LIMIT}\n"
@@ -486,16 +568,15 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(msg, parse_mode="HTML")
 
-    import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
+# --- Health Check Server ---
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"DealBot is alive!")
+
     def log_message(self, format, *args):
-        return  # Logs clean rakhne ke liye
+        return
 
 def start_health_server():
     port = int(os.environ.get("PORT", 10000))
@@ -512,12 +593,9 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("post", post_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
 
-    # Har 15 min mein drip-poster check karega (1-2.5 hr gap ke saath max 6 posts/day)
     app.job_queue.run_repeating(auto_drip_job, interval=900, first=120)
-    # Har 24 ghante mein fresh daily scan
     app.job_queue.run_repeating(daily_scan_job, interval=86400, first=86400)
     threading.Thread(target=start_health_server, daemon=True).start()
 
-    print("Auto-Drip Amazon DealBot chal raha hai (6 posts/day spaced 1-2.5 hrs)...")
-
+    print("Auto-Drip Amazon DealBot chal raha hai (Priority + Anti-Variant Mode)...")
     app.run_polling()
