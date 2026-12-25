@@ -398,7 +398,7 @@ async def post_one_pending_deal(bot, fallback_chat_id=None) -> bool:
     for score, idx, r in candidates:
         asin = str(r.get("asin", "")).strip()
         price = clean_price(str(r.get("current_price", "")))
-        raw_title = str(r.get("title", "Amazon Deal")).strip()
+        raw_title = str(r.get("title", "Amazon Deal")).strip().rstrip("|-/, ")
         prefix = normalize_title_prefix(raw_title)
 
         # Agar is product ka koi variant pehle post ho chuka hai toh skip & mark POSTED
@@ -407,19 +407,18 @@ async def post_one_pending_deal(bot, fallback_chat_id=None) -> bool:
             continue
 
         cat_name = html.escape(str(r.get("category", "DEAL")).strip().upper())
-        title = html.escape(raw_title)
-        demand = html.escape(str(r.get("demand_signal") or r.get("demand") or "Popular Deal").strip())
+        title = html.escape(raw_title[:85]) # Short & crisp rakhein
+        demand = html.escape(str(r.get("demand_signal") or r.get("demand") or "").strip())
+        demand_line = f"📊 <i>{demand}</i>\n" if demand and demand.lower() != "popular deal" else ""
         mrp = clean_price(str(r.get("mrp", ""))) or price
         disc = r.get("discount_pct", 0)
         image_url = str(r.get("image_url", "")).strip()
         aff_url = make_affiliate_url(asin)
 
         caption = (
-            f"🔥 <b>{disc}% OFF | {cat_name}</b>\n\n"
-            f"<b>{title}</b>\n"
-            f"📊 <i>{demand}</i>\n\n"
-            f"💰 <b>Deal Price:</b> ₹{price:,.0f}\n"
-            f"🏷️ <b>MRP:</b> <s>₹{mrp:,.0f}</s>\n\n"
+            f"<b>{title}</b>\n\n"
+            f"💰 <b>₹{price:,.0f}</b>  <s>₹{mrp:,.0f}</s>  <b>({disc}% OFF)</b>\n"
+            f"{demand_line}\n"
             f"<i>#Ad | Amazon Affiliate Link</i>"
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("Grab Deal on Amazon 🛒", url=aff_url)]])
